@@ -60,6 +60,14 @@ out and back in.
 
 ### 3. Add your server
 
+**Got a share code?** You don't need a server address or password. Copy
+the code, open sshproxy and click **Set up** when it asks. If it doesn't
+ask, click **I have a share code** and paste the code. sshproxy switches
+on System proxy and Start at login for you, and you're done. More in
+[Sharing](docs/sharing.md#for-the-person-receiving-a-code).
+
+**Or add your own server:**
+
 1. Click **Add server**.
 2. Type your server as `username@address`, for example `root@1.2.3.4`.
    If the server uses a port other than 22, add it at the end:
@@ -151,6 +159,36 @@ one is fastest right now.
 - **Routing**: send some websites through a particular server or chain, or
   straight out without any proxy. Rules are checked from the top and the
   first one that matches decides.
+
+### Share with family
+
+If you've set up a server, you can let family or friends use it without
+telling them any address or password.
+
+1. In **Share with family and friends**, click **Share**.
+2. Type a name (for example `Mom`) and tick the servers to share. A server
+   that can't be shared says why next to it.
+3. Click **Create**, then **Copy**, and send the code in a private chat.
+   Anyone with the code can use your servers, so don't post it anywhere
+   public.
+
+**Share again** makes a new code for the same person, for example after
+you add a server. Their old code stops working, so they need to paste the
+new one. **Revoke** takes their access away; nobody else is affected.
+It applies the next time their sshproxy connects (after a restart or a
+network change), not to a connection that is already open.
+Servers that weren't connected at the time are listed as "not checked":
+revoke or share again when they're back.
+
+Limits: the server must run OpenSSH 7.2 or newer (not Windows), can't be
+reached through a jump host, and sharing only works with the server's
+`~/.ssh/authorized_keys`. A server you got from a share code can't be
+shared again. The code carries only servers, not your routing rules. If
+you log in as root, people log in to an ordinary `sshproxy` account that
+sshproxy creates instead.
+
+The full guide, including what changes on your server, security and every
+message you might see, is in [docs/sharing.md](docs/sharing.md).
 
 ## Command line
 
