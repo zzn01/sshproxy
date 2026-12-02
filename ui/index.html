@@ -155,7 +155,7 @@
 <body>
 <main>
   <div id="noToken" class="banner hidden">This page needs its access key. Open it from the sshproxy tray icon, or with the link printed in the terminal.</div>
-  <div id="error" class="banner hidden"></div>
+  <div id="error" class="banner hidden"><span id="errorText"></span> <button class="link hidden" id="errorImport">Paste a new share code</button></div>
 
   <div class="status" id="status">
     <div class="row" style="align-items:flex-start">
@@ -199,9 +199,22 @@
     <div class="section-head">
       <h2>Servers</h2>
       <span class="note">Click a node to always use it while it works.</span>
+      <button class="link" id="openImport">I have a share code</button>
       <button class="primary" id="openAdd">Add server</button>
     </div>
     <div class="group" id="sources"></div>
+  </section>
+
+  <section class="needsSources">
+    <div class="section-head" id="shareHead">
+      <h2>Share with family and friends</h2>
+      <span class="note"></span>
+      <button id="openShare">Share</button>
+    </div>
+    <div class="group" id="sharesGroup">
+      <div id="shares"></div>
+      <div class="footer msg hidden" id="shareNote"></div>
+    </div>
   </section>
 
   <section class="needsSources">
@@ -278,6 +291,50 @@
       </details>
     </form>
   </div>
+</div>
+
+<!-- share servers -->
+<div class="modal hidden" id="shareSheet">
+  <div class="sheet">
+    <div class="row" style="margin-bottom:14px"><h2 class="grow" style="margin:0" id="shareTitle">Share servers</h2>
+      <button class="quiet" id="closeShare" aria-label="Close">✕</button></div>
+    <form id="shareForm" autocomplete="off">
+      <div class="fields" style="grid-template-columns: 110px 1fr; margin-top:0">
+        <label for="shareName">Name</label>
+        <input type="text" id="shareName" placeholder="Who is it for? For example Mom" spellcheck="false">
+      </div>
+      <div class="muted small" style="margin-top:12px">Servers to share</div>
+      <div id="shareTargets"></div>
+      <div class="msg bad" id="shareMsg" style="margin-top:6px"></div>
+      <div class="actions">
+        <button type="button" id="shareCancel">Cancel</button>
+        <button class="primary" id="shareCreate">Create</button>
+      </div>
+    </form>
+    <div id="shareResult" class="hidden">
+      <textarea id="shareCode" readonly rows="6" spellcheck="false" aria-label="Share code"></textarea>
+      <div class="muted small" style="margin-top:8px">Anyone with this code can use your servers as a proxy. Send it in a private chat.</div>
+      <div class="msg" id="shareUnchecked" style="margin-top:6px"></div>
+      <div class="actions">
+        <button id="shareCopy">Copy</button>
+        <button class="primary" id="shareDone">Done</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- import a share code -->
+<div class="modal hidden" id="importSheet">
+  <form class="sheet" id="importForm" autocomplete="off">
+    <div class="row" style="margin-bottom:14px"><h2 class="grow" style="margin:0">Paste your share code</h2>
+      <button type="button" class="quiet" id="closeImport" aria-label="Close">✕</button></div>
+    <textarea id="importCode" rows="6" spellcheck="false" placeholder="sshproxy1:…" aria-label="Share code"></textarea>
+    <div class="msg bad" id="importMsg" style="margin-top:6px"></div>
+    <div class="actions">
+      <button type="button" id="importCancel">Cancel</button>
+      <button class="primary" id="importGo">Continue</button>
+    </div>
+  </form>
 </div>
 
 <!-- SSH login questions -->
@@ -397,6 +454,8 @@ document.addEventListener("keydown", e => {
   if (e.key !== "Escape") return;
   if (!$("dialog").classList.contains("hidden")) $("dialogCancel").click();
   else if (!$("editModal").classList.contains("hidden")) show("editModal", false);
+  else if (!$("shareSheet").classList.contains("hidden")) show("shareSheet", false);
+  else if (!$("importSheet").classList.contains("hidden")) show("importSheet", false);
   else if (!$("addSheet").classList.contains("hidden")) show("addSheet", false);
 });
 
@@ -474,7 +533,8 @@ function renderItem(s, opts) {
 function renderSources() {
   if (!st.sources.length) {
     $("sources").innerHTML = `<div class="empty"><p>No servers yet. Add an SSH server you can log in to.</p>
-      <button class="primary" data-add>Add server</button></div>`;
+      <button data-add>Add server</button>
+      <button class="primary" data-import>I have a share code</button></div>`;
     return;
   }
   const items = st.sources.map(s => renderItem(s, { edit: true, remove: true }));
@@ -487,6 +547,7 @@ $("sources").onclick = async e => {
   const b = e.target.closest("button");
   if (!b) return;
   if (b.hasAttribute("data-add")) return openAdd();
+  if (b.hasAttribute("data-import")) return openImport();
   if (b.dataset.edit) return openEdit(st.sources.find(s => s.name === b.dataset.edit));
   if (b.dataset.remove) {
     if (!await confirmDialog(`Remove "${b.dataset.remove}"?\nRules and chains that use it are updated.`, "Remove")) return;
@@ -499,6 +560,144 @@ $("sources").onclick = async e => {
   }
   refresh();
 };
+
+// ---------- share ----------
+
+let shareState = { targets: [], shares: [], unchecked: [] };
+let shareNote = "";
+
+async function loadShares() {
+  try { shareState = await api("GET", "/api/shares"); shareNote = ""; }
+  catch (e) { shareNote = e.message; }
+  renderShares();
+}
+
+function renderShares() {
+  // A recipient's servers can't be shared on, so there is nothing to offer.
+  const canShare = shareState.targets.some(t => !t.reason);
+  show("openShare", canShare);
+  $("shares").innerHTML = shareState.shares.length ? shareState.shares.map(s => `
+    <div class="item row">
+      <span class="name">${esc(s.name)}</span>
+      <span class="grow muted ellipsis">${esc(s.servers.join(", "))}</span>
+      <button class="quiet" data-again="${esc(s.name)}">Share again</button>
+      <button class="quiet remove" data-revoke="${esc(s.name)}">Revoke</button>
+    </div>`).join("") : canShare ? `<div class="empty muted">Nobody yet. Click Share to give family a code that gets them online.</div>` : "";
+  show("shares", shareState.shares.length > 0 || canShare);
+  const any = shareState.shares.length > 0 || canShare || !!shareNote;
+  show("sharesGroup", any);
+  show("shareHead", any); // nothing at all for a recipient
+  $("shareNote").textContent = shareNote;
+  show("shareNote", !!shareNote);
+}
+
+$("shares").onclick = async e => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (b.dataset.again) return openShare(shareState.shares.find(s => s.name === b.dataset.again));
+  if (!b.dataset.revoke) return;
+  if (!await confirmDialog(`Revoke access for "${b.dataset.revoke}"?`, "Revoke")) return;
+  try {
+    const r = await api("DELETE", "/api/shares/" + encodeURIComponent(b.dataset.revoke));
+    await loadShares();
+    shareNote = r.unchecked?.length ? "not checked: " + r.unchecked.join(", ") : "";
+    renderShares();
+  } catch (err) { await showError(err.message); }
+};
+
+let sharingAgain = false;
+async function openShare(again) {
+  await loadShares();
+  sharingAgain = !!again;
+  $("shareTitle").textContent = again ? "Share again" : "Share servers";
+  $("shareName").value = again ? again.name : "";
+  $("shareName").readOnly = sharingAgain;
+  $("shareTargets").innerHTML = shareState.targets.map(t => `
+    <div class="member"><label class="radio" style="margin:0;white-space:nowrap"><input type="checkbox" data-server="${esc(t.name)}"
+      ${t.reason ? "disabled" : (!again || again.servers.includes(t.name) ? "checked" : "")}> ${esc(t.name)}</label>
+      <span class="muted small">${esc(t.reason || "")}</span></div>`).join("");
+  $("shareMsg").textContent = "";
+  show("shareForm"); show("shareResult", false);
+  show("shareSheet");
+  (again ? $("shareCreate") : $("shareName")).focus();
+}
+$("openShare").onclick = () => openShare();
+$("closeShare").onclick = $("shareCancel").onclick = $("shareDone").onclick = () => show("shareSheet", false);
+$("shareSheet").onclick = e => { if (e.target === $("shareSheet")) show("shareSheet", false); };
+$("shareForm").onsubmit = async e => {
+  e.preventDefault();
+  const servers = [...document.querySelectorAll("#shareTargets input:checked:not(:disabled)")].map(el => el.dataset.server);
+  $("shareCreate").disabled = true;
+  $("shareMsg").textContent = "";
+  try {
+    const r = await api("POST", "/api/shares", { name: $("shareName").value.trim(), servers, again: sharingAgain });
+    $("shareCode").value = r.code;
+    $("shareUnchecked").textContent = r.unchecked?.length ? "not checked: " + r.unchecked.join(", ") : "";
+    show("shareForm", false); show("shareResult");
+    $("shareCode").select();
+    loadShares();
+  } catch (err) { $("shareMsg").textContent = err.message; }
+  $("shareCreate").disabled = false;
+};
+$("shareCopy").onclick = () => {
+  navigator.clipboard?.writeText($("shareCode").value).then(() => {
+    $("shareCopy").textContent = "Copied"; setTimeout(() => $("shareCopy").textContent = "Copy", 1500);
+  }, () => $("shareCode").select());
+};
+
+// ---------- import a share code ----------
+
+function openImport() {
+  $("importCode").value = "";
+  $("importMsg").textContent = "";
+  show("importSheet");
+  $("importCode").focus();
+}
+$("openImport").onclick = $("errorImport").onclick = openImport;
+$("closeImport").onclick = $("importCancel").onclick = () => show("importSheet", false);
+$("importSheet").onclick = e => { if (e.target === $("importSheet")) show("importSheet", false); };
+
+// importCode previews the code, asks once, then sets up. It returns an
+// error message to show in the paste box, or "" when done or declined.
+async function importCode(code) {
+  let p;
+  try { p = await api("POST", "/api/share/preview", { code }); }
+  catch (err) { return err.message; }
+  show("importSheet", false);
+  let text = "Set up sshproxy from this share code?\n\nServers: " + p.servers.join(", ");
+  if (p.replaces) text += "\n\nThis replaces your current servers and rules";
+  if (!await dialog({ text, ok: "Set up" })) return "";
+  try {
+    await api("POST", "/api/share/import", { code });
+    chainsShown = routingShown = "";
+  } catch (err) { await showError(err.message); }
+  refresh();
+  loadShares();
+  return "";
+}
+$("importForm").onsubmit = async e => {
+  e.preventDefault();
+  $("importGo").disabled = true;
+  $("importMsg").textContent = await importCode($("importCode").value);
+  $("importGo").disabled = false;
+};
+
+// On first load with no servers, offer a share code found on the clipboard.
+// The server also checks the config file, since servers may still be
+// starting.
+async function offerClipboardCode() {
+  try {
+    while (st && st.loading) {
+      await new Promise(r => setTimeout(r, 500));
+      await refresh();
+    }
+    if (!st || st.sources.length) return;
+    const { code } = await api("GET", "/api/share/clipboard");
+    if (!code) return;
+    const err = await importCode(code);
+    if (err) await showError(err);
+  } catch (e) {}
+}
 
 // ---------- rename / SSH settings ----------
 
@@ -807,7 +1006,8 @@ function render() {
   if (!switchBusy) $("sysproxy").checked = st.systemProxy;
   show("autostartSwitch", st.autostart !== undefined);
   if (!switchBusy && st.autostart !== undefined) $("autostart").checked = st.autostart;
-  $("error").textContent = st.error || "";
+  $("errorText").textContent = st.error || "";
+  show("errorImport", !!st.revoked);
   show("error", !!st.error);
   renderStatus();
   renderManual();
@@ -815,6 +1015,7 @@ function render() {
   const has = st.sources.length > 0;
   document.querySelectorAll(".needsSources").forEach(el => el.classList.toggle("hidden", !has));
   show("openAdd", has);
+  show("openImport", has);
   $("sysproxy").disabled = !has && !st.systemProxy;
 
   // Editors re-render only when the server's version changed and there are
@@ -841,9 +1042,14 @@ function render() {
   }
 }
 
+// sourcesKey changes when a server connects or goes away; sharing is
+// reloaded then, as servers connect after the page loads.
+let sourcesKey = null;
 async function refresh() {
   try { st = await api("GET", "/api/state"); render(); }
-  catch (e) { $("error").textContent = e.message; show("error"); }
+  catch (e) { $("errorText").textContent = e.message; show("errorImport", false); show("error"); return; }
+  const key = st.sources.map(s => s.name + ":" + s.status).join(",");
+  if (key !== sourcesKey) { sourcesKey = key; loadShares(); }
 }
 
 async function toggle(e, path) {
@@ -937,7 +1143,10 @@ $("promptForm").onsubmit = e => { e.preventDefault(); answer(false); };
 $("promptCancel").onclick = () => answer(true);
 
 if (!token) show("noToken");
-else { refresh(); setInterval(refresh, 2000); }
+else {
+  refresh().then(offerClipboardCode);
+  setInterval(refresh, 2000);
+}
 </script>
 </body>
 </html>

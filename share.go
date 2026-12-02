@@ -118,15 +118,15 @@ func (e *engine) shares() (sharesState, error) {
 	return st, nil
 }
 
-// createShare grants name on servers and returns the code. again allows an
-// existing name: its line is replaced where present and removed from
-// servers not in the list.
-func (e *engine) createShare(name string, servers []string, again bool) (string, error) {
+// createShare grants name on servers and returns the code and the servers
+// that couldn't be checked. again allows an existing name: its line is
+// replaced where present and removed from servers not in the list.
+func (e *engine) createShare(name string, servers []string, again bool) (string, []string, error) {
 	if err := validShareName(name); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if len(servers) == 0 {
-		return "", errors.New("choose at least one server")
+		return "", nil, errors.New("choose at least one server")
 	}
 	e.shareMu.Lock()
 	defer e.shareMu.Unlock()
@@ -134,10 +134,10 @@ func (e *engine) createShare(name string, servers []string, again bool) (string,
 	for _, s := range servers {
 		i := slices.IndexFunc(st.Targets, func(t shareTarget) bool { return t.Name == s })
 		if i < 0 {
-			return "", fmt.Errorf("no server named %q", s)
+			return "", nil, fmt.Errorf("no server named %q", s)
 		}
 		if r := st.Targets[i].Reason; r != "" {
-			return "", fmt.Errorf("%s can't be shared: %s", s, r)
+			return "", nil, fmt.Errorf("%s can't be shared: %s", s, r)
 		}
 	}
 
@@ -145,21 +145,21 @@ func (e *engine) createShare(name string, servers []string, again bool) (string,
 	for i, s := range ready {
 		content, err := readAuthorizedKeys(s.c, s.account)
 		if err != nil {
-			return "", fmt.Errorf("%s: %w", s.name, err)
+			return "", nil, fmt.Errorf("%s: %w", s.name, err)
 		}
 		if !again && slices.Contains(listShares(content), name) {
-			return "", fmt.Errorf("%q is already shared", name)
+			return "", nil, fmt.Errorf("%q is already shared", name)
 		}
 		old[i] = content
 	}
 
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	sshPub, err := ssh.NewPublicKey(pub)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	code := &shareCode{Name: name, Key: priv.Seed()}
 	for _, s := range ready {
@@ -172,7 +172,7 @@ func (e *engine) createShare(name string, servers []string, again bool) (string,
 	}
 	text, err := code.encode()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 
 	line := shareLine(sshPub, name)
@@ -193,12 +193,12 @@ func (e *engine) createShare(name string, servers []string, again bool) (string,
 					e.logs.logf("%s: couldn't undo sharing with %s: %v", ready[j].name, name, err)
 				}
 			}
-			return "", fmt.Errorf("%s: %w", s.name, err)
+			return "", nil, fmt.Errorf("%s: %w", s.name, err)
 		}
 		written = append(written, i)
 	}
 	e.logs.logf("Shared with %s", name)
-	return text, nil
+	return text, st.Unchecked, nil
 }
 
 // revokeShare removes name from every connected server that has it and
@@ -238,9 +238,12 @@ func (e *engine) previewShare(code string) (sharePreview, error) {
 	for _, sv := range c.Servers {
 		p.Servers = append(p.Servers, sv.Name)
 	}
-	e.mu.Lock()
-	p.Replaces = e.cfg != nil && len(e.cfg.Proxies) > 0
-	e.mu.Unlock()
+	// The file, not the running setup: that is still empty while starting.
+	cfg, err := e.load()
+	if err != nil {
+		return sharePreview{}, err
+	}
+	p.Replaces = len(cfg.Proxies) > 0
 	return p, nil
 }
 

@@ -160,7 +160,7 @@ func TestRevokedShareShowsInPanel(t *testing.T) {
 			t.Fatal(err)
 		}
 		st = v.(panelState)
-		return st.Error == errShareRevoked.Error()
+		return st.Error == errShareRevoked.Error() && st.Revoked
 	})
 	if strings.Contains(fmt.Sprint(st.Logs), "restart sshproxy") {
 		t.Fatalf("log tells a revoked share to restart:\n%v", st.Logs)

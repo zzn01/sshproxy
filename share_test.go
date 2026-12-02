@@ -118,9 +118,9 @@ func TestShareTargets(t *testing.T) {
 func TestCreateShare(t *testing.T) {
 	e, a, b := twoServers(t)
 	before := a.keys()
-	codeText, err := e.createShare("Mom", []string{"a", "b"}, false)
-	if err != nil {
-		t.Fatal(err)
+	codeText, unchecked, err := e.createShare("Mom", []string{"a", "b"}, false)
+	if err != nil || len(unchecked) != 0 {
+		t.Fatal(unchecked, err)
 	}
 	code, err := decodeShareCode(codeText)
 	if err != nil {
@@ -181,7 +181,7 @@ func TestCreateShareRejectsBadInput(t *testing.T) {
 		{"Mom", nil},
 		{"Mom", []string{"nosuch"}},
 	} {
-		if _, err := e.createShare(c.name, c.servers, false); err == nil {
+		if _, _, err := e.createShare(c.name, c.servers, false); err == nil {
 			t.Errorf("createShare(%q, %v) accepted", c.name, c.servers)
 		}
 	}
@@ -189,27 +189,31 @@ func TestCreateShareRejectsBadInput(t *testing.T) {
 
 func TestCreateShareDuplicateAndAgain(t *testing.T) {
 	e, a, b := twoServers(t)
-	if _, err := e.createShare("Mom", []string{"a", "b"}, false); err != nil {
+	if _, _, err := e.createShare("Mom", []string{"a", "b"}, false); err != nil {
 		t.Fatal(err)
 	}
 	keysA, keysB := a.keys(), b.keys()
-	if _, err := e.createShare("Mom", []string{"a"}, false); err == nil || err.Error() != `"Mom" is already shared` {
+	if _, _, err := e.createShare("Mom", []string{"a"}, false); err == nil || err.Error() != `"Mom" is already shared` {
 		t.Fatalf("got %v", err)
 	}
 	if a.keys() != keysA || b.keys() != keysB {
 		t.Fatal("a failed share changed the servers")
 	}
 
+	// b is down: sharing again can't take Mom off it, and says so.
+	b.ln.Close()
+	b.dropAll()
+	eventually(t, "b disconnected", func() bool { return e.app.managers["b"].client() == nil })
 	oldLine := shareLines(a, "Mom")[0]
-	if _, err := e.createShare("Mom", []string{"a"}, true); err != nil {
-		t.Fatal(err)
+	if _, unchecked, err := e.createShare("Mom", []string{"a"}, true); err != nil || !slices.Equal(unchecked, []string{"b"}) {
+		t.Fatal(unchecked, err)
 	}
 	got := shareLines(a, "Mom")
 	if len(got) != 1 || got[0] == oldLine || strings.Contains(a.keys(), oldLine) {
 		t.Fatalf("server a lines %q", got)
 	}
-	if got := shareLines(b, "Mom"); len(got) != 0 {
-		t.Fatalf("server b still has %q", got)
+	if got := shareLines(b, "Mom"); len(got) != 1 {
+		t.Fatalf("server b lines %q", got)
 	}
 }
 
@@ -217,7 +221,7 @@ func TestCreateShareRollsBack(t *testing.T) {
 	e, a, b := twoServers(t)
 	before := a.keys()
 	b.failWrite.Store(true)
-	if _, err := e.createShare("Mom", []string{"a", "b"}, false); err == nil || !strings.Contains(err.Error(), "b") {
+	if _, _, err := e.createShare("Mom", []string{"a", "b"}, false); err == nil || !strings.Contains(err.Error(), "b") {
 		t.Fatalf("got %v", err)
 	}
 	if a.keys() != before {
@@ -229,7 +233,7 @@ func TestCreateShareRestoresTheFailedServer(t *testing.T) {
 	e, a, b := twoServers(t)
 	beforeA, beforeB := a.keys(), b.keys()
 	b.lostOK.Store(true) // the write lands but its success is never seen
-	if _, err := e.createShare("Mom", []string{"a", "b"}, false); err == nil {
+	if _, _, err := e.createShare("Mom", []string{"a", "b"}, false); err == nil {
 		t.Fatal("want an error")
 	}
 	if a.keys() != beforeA || b.keys() != beforeB {
@@ -240,7 +244,7 @@ func TestCreateShareRestoresTheFailedServer(t *testing.T) {
 func TestRevokeShare(t *testing.T) {
 	e, a, b := twoServers(t)
 	before := a.keys()
-	if _, err := e.createShare("妈妈", []string{"a", "b"}, false); err != nil {
+	if _, _, err := e.createShare("妈妈", []string{"a", "b"}, false); err != nil {
 		t.Fatal(err)
 	}
 	st, err := e.shares()
@@ -275,7 +279,7 @@ func TestShareFromRoot(t *testing.T) {
 	const rootKeys = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@laptop\n"
 	srv.setKeys(rootKeys)
 
-	code, err := e.createShare("Mom", []string{"r"}, false)
+	code, _, err := e.createShare("Mom", []string{"r"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,9 +321,12 @@ func TestSharePanelRoutes(t *testing.T) {
 	e, _, _ := twoServers(t)
 	p := newPanel(e, "127.0.0.1:7890", &uiPrompter{})
 	w := panelRequest(t, p, "POST", "/api/shares", p.token, map[string]any{"name": "Mom", "servers": []string{"a", "b"}})
-	var created struct{ Code string }
+	var created struct {
+		Code      string
+		Unchecked []string
+	}
 	json.NewDecoder(w.Body).Decode(&created)
-	if w.Code != 200 || !strings.HasPrefix(created.Code, shareCodePrefix) {
+	if w.Code != 200 || !strings.HasPrefix(created.Code, shareCodePrefix) || created.Unchecked == nil {
 		t.Fatalf("create: %d %+v", w.Code, created)
 	}
 	w = panelRequest(t, p, "GET", "/api/shares", p.token, nil)
@@ -352,7 +359,7 @@ func TestImportShare(t *testing.T) {
 	if err := sharer.setRouting(nil, "main"); err != nil {
 		t.Fatal(err)
 	}
-	code, err := sharer.createShare("Mom", []string{"a", "b"}, false)
+	code, _, err := sharer.createShare("Mom", []string{"a", "b"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -400,7 +407,7 @@ func TestImportShare(t *testing.T) {
 
 func TestImportShareHostKeyConflict(t *testing.T) {
 	sharer, a, _ := twoServers(t)
-	code, err := sharer.createShare("Mom", []string{"a", "b"}, false)
+	code, _, err := sharer.createShare("Mom", []string{"a", "b"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +435,7 @@ func TestImportShareHostKeyConflict(t *testing.T) {
 
 func TestImportShareReplacesConfig(t *testing.T) {
 	sharer, a, b := twoServers(t)
-	code, err := sharer.createShare("Mom", []string{"a", "b"}, false)
+	code, _, err := sharer.createShare("Mom", []string{"a", "b"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,6 +455,18 @@ func TestImportShareReplacesConfig(t *testing.T) {
 	}
 	if p, err := e.previewShare(code); err != nil || !p.Replaces {
 		t.Fatalf("preview = %+v %v", p, err)
+	}
+	// While starting the running setup is still empty: the file decides.
+	e.mu.Lock()
+	running, app := e.cfg, e.app
+	e.cfg, e.app = nil, nil
+	e.mu.Unlock()
+	p, err := e.previewShare(code)
+	e.mu.Lock()
+	e.cfg, e.app = running, app
+	e.mu.Unlock()
+	if err != nil || !p.Replaces {
+		t.Fatalf("preview while starting = %+v %v", p, err)
 	}
 	if err := e.importShare(code); err != nil {
 		t.Fatal(err)
@@ -482,7 +501,7 @@ func TestImportTurnsOnSwitches(t *testing.T) {
 	t.Cleanup(func() { osSetProxy, osClearProxy = setSystemProxy, clearSystemProxy })
 
 	sharer, _, _ := twoServers(t)
-	code, err := sharer.createShare("Mom", []string{"a"}, false)
+	code, _, err := sharer.createShare("Mom", []string{"a"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +530,7 @@ func TestImportTurnsOnSwitches(t *testing.T) {
 
 func TestShareClipboard(t *testing.T) {
 	sharer, _, _ := twoServers(t)
-	code, err := sharer.createShare("Mom", []string{"a"}, false)
+	code, _, err := sharer.createShare("Mom", []string{"a"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,5 +551,16 @@ func TestShareClipboard(t *testing.T) {
 		if w.Code != 200 || got.Code != c.want {
 			t.Fatalf("clipboard: %d %s", w.Code, w.Body)
 		}
+	}
+
+	// A sharer who copied their own code and restarts isn't offered it,
+	// even before their servers have started.
+	cfg := &appConfig{path: e.path, Proxies: map[string]proxySource{"mine": {SSH: "tester@127.0.0.1:1"}}}
+	if err := cfg.save(); err != nil {
+		t.Fatal(err)
+	}
+	w := panelRequest(t, p, "GET", "/api/share/clipboard", p.token, nil)
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"code":""}` {
+		t.Fatalf("clipboard with servers: %d %s", w.Code, w.Body)
 	}
 }

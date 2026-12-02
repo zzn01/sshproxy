@@ -130,6 +130,7 @@ type (
 		ReopenHint  string         `json:"reopenHint,omitempty"`
 		Loading     bool           `json:"loading"`
 		Error       string         `json:"error,omitempty"`
+		Revoked     bool           `json:"revoked,omitempty"` // a share code stopped working
 		Sources     []sourceState  `json:"sources"`
 		Groups      []sourceState  `json:"groups"`
 		Routing     routingState   `json:"routing"`
@@ -233,7 +234,7 @@ func (p *panel) state(*http.Request) (any, error) {
 	}
 	if a != nil {
 		if st.Error == "" && a.revoked() {
-			st.Error = errShareRevoked.Error()
+			st.Error, st.Revoked = errShareRevoked.Error(), true
 		}
 		for _, src := range a.sources {
 			d := describe(src)
@@ -360,8 +361,8 @@ func (p *panel) createShare(r *http.Request) (any, error) {
 	if err := decodeBody(r, &req); err != nil {
 		return nil, err
 	}
-	code, err := p.e.createShare(req.Name, req.Servers, req.Again)
-	return map[string]string{"code": code}, err
+	code, unchecked, err := p.e.createShare(req.Name, req.Servers, req.Again)
+	return map[string]any{"code": code, "unchecked": unchecked}, err
 }
 
 func (p *panel) revokeShare(r *http.Request) (any, error) {
@@ -402,10 +403,12 @@ func (p *panel) importShare(r *http.Request) (any, error) {
 	return struct{}{}, nil
 }
 
-// shareClipboard returns the clipboard text if it is a share code.
+// shareClipboard returns the clipboard text if it is a share code and
+// the config file has no servers yet (the running setup may still be
+// starting).
 func (p *panel) shareClipboard(*http.Request) (any, error) {
 	code := ""
-	if p.clipboard != nil {
+	if cfg, err := p.e.load(); err == nil && len(cfg.Proxies) == 0 && p.clipboard != nil {
 		if s := p.clipboard(); s != "" {
 			if _, err := decodeShareCode(s); err == nil {
 				code = s
