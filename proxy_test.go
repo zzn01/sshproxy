@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/binary"
@@ -35,6 +36,9 @@ type testServer struct {
 	byTarget  map[string]int // tunnels per target address
 	hostKey   ssh.Signer
 	authFails atomic.Int32
+	authKeys  string // simulated remote ~/.ssh/authorized_keys
+	acctKeys  string // simulated ~sshproxy/.ssh/authorized_keys
+	banner    string // printed before every command, like a login shell's rc file
 }
 
 func newTestServer(t *testing.T) *testServer {
@@ -109,6 +113,8 @@ func (s *testServer) serve() {
 
 func (s *testServer) config(key ssh.Signer) *ssh.ServerConfig {
 	cfg := &ssh.ServerConfig{
+		ServerVersion:     "SSH-2.0-OpenSSH_9.6",
+		PublicKeyCallback: s.matchKey,
 		PasswordCallback: func(_ ssh.ConnMetadata, pw []byte) (*ssh.Permissions, error) {
 			if string(pw) == s.password {
 				return nil, nil
@@ -122,13 +128,17 @@ func (s *testServer) config(key ssh.Signer) *ssh.ServerConfig {
 }
 
 func (s *testServer) handle(c net.Conn, cfg *ssh.ServerConfig) {
-	_, chans, reqs, err := ssh.NewServerConn(c, cfg)
+	sc, chans, reqs, err := ssh.NewServerConn(c, cfg)
 	if err != nil {
 		c.Close()
 		return
 	}
 	go ssh.DiscardRequests(reqs)
 	for nc := range chans {
+		if nc.ChannelType() == "session" {
+			go s.serveSession(nc, sc.Permissions != nil && sc.Permissions.Extensions["restricted"] == "1")
+			continue
+		}
 		if nc.ChannelType() != "direct-tcpip" {
 			nc.Reject(ssh.UnknownChannelType, "")
 			continue
@@ -171,6 +181,87 @@ func (s *testServer) handle(c net.Conn, cfg *ssh.ServerConfig) {
 			target.Close()
 			ch.Close()
 		}()
+	}
+}
+
+// keysOf returns the simulated authorized_keys of account ("" for the
+// login's own). The caller holds mu.
+func (s *testServer) keysOf(account string) *string {
+	if account == shareAccount {
+		return &s.acctKeys
+	}
+	return &s.authKeys
+}
+
+// matchKey accepts keys listed in the user's authorized_keys; a line with
+// command="..." marks the login restricted, like OpenSSH's forced command.
+func (s *testServer) matchKey(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+	s.mu.Lock()
+	content := *s.keysOf(meta.User())
+	s.mu.Unlock()
+	for line := range strings.SplitSeq(content, "\n") {
+		pub, _, opts, _, err := ssh.ParseAuthorizedKey([]byte(strings.TrimSuffix(line, "\r")))
+		if err != nil || !bytes.Equal(pub.Marshal(), key.Marshal()) {
+			continue
+		}
+		restricted := "0"
+		for _, o := range opts {
+			if strings.HasPrefix(o, "command=") {
+				restricted = "1"
+			}
+		}
+		return &ssh.Permissions{Extensions: map[string]string{"restricted": restricted}}, nil
+	}
+	return nil, errors.New("unknown key")
+}
+
+// serveSession simulates the two authorized_keys scripts for the login and
+// for shareAccount.
+// Any other command fails; a restricted key only gets the forced command.
+func (s *testServer) serveSession(nc ssh.NewChannel, restricted bool) {
+	ch, reqs, err := nc.Accept()
+	if err != nil {
+		return
+	}
+	defer ch.Close()
+	for req := range reqs {
+		if req.Type != "exec" {
+			req.Reply(false, nil)
+			continue
+		}
+		var msg struct{ Command string }
+		ssh.Unmarshal(req.Payload, &msg)
+		req.Reply(true, nil)
+		status := byte(0)
+		s.mu.Lock()
+		io.WriteString(ch, s.banner)
+		s.mu.Unlock()
+		account := ""
+		if strings.Contains(msg.Command, keysDir(shareAccount)) {
+			account = shareAccount
+		}
+		switch {
+		case restricted:
+			io.WriteString(ch, "This key only works with sshproxy\n")
+		case msg.Command == readKeysCommand(account):
+			s.mu.Lock()
+			io.WriteString(ch, "sshproxy-begin\n"+*s.keysOf(account)+"sshproxy-ok\n")
+			s.mu.Unlock()
+		case strings.Contains(msg.Command, "authorized_keys.sshproxy"):
+			b, _ := io.ReadAll(ch)
+			if msg.Command != writeKeysCommand(account, len(b)) {
+				status = 1
+				break
+			}
+			s.mu.Lock()
+			*s.keysOf(account) = string(b)
+			s.mu.Unlock()
+			io.WriteString(ch, "sshproxy-ok\n")
+		default:
+			status = 1
+		}
+		ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(status)}))
+		return
 	}
 }
 
