@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"encoding/binary"
@@ -36,9 +37,12 @@ type testServer struct {
 	byTarget  map[string]int // tunnels per target address
 	hostKey   ssh.Signer
 	authFails atomic.Int32
-	authKeys  string // simulated remote ~/.ssh/authorized_keys
-	acctKeys  string // simulated ~sshproxy/.ssh/authorized_keys
-	banner    string // printed before every command, like a login shell's rc file
+	authKeys  string      // simulated remote ~/.ssh/authorized_keys
+	acctKeys  string      // simulated ~sshproxy/.ssh/authorized_keys
+	failWrite atomic.Bool // the authorized_keys write script prints nothing
+	lostOK    atomic.Bool // the write script stores the file, then prints nothing
+	version   string      // SSH version string; OpenSSH 9.6 if empty
+	banner    string      // printed before every command, like a login shell's rc file
 }
 
 // setKeys replaces the simulated authorized_keys.
@@ -112,15 +116,15 @@ func (s *testServer) serve() {
 		}
 		s.mu.Lock()
 		s.conns = append(s.conns, c)
-		key := s.hostKey
+		key, version := s.hostKey, cmp.Or(s.version, "SSH-2.0-OpenSSH_9.6")
 		s.mu.Unlock()
-		go s.handle(c, s.config(key))
+		go s.handle(c, s.config(key, version))
 	}
 }
 
-func (s *testServer) config(key ssh.Signer) *ssh.ServerConfig {
+func (s *testServer) config(key ssh.Signer, version string) *ssh.ServerConfig {
 	cfg := &ssh.ServerConfig{
-		ServerVersion:     "SSH-2.0-OpenSSH_9.6",
+		ServerVersion:     version,
 		PublicKeyCallback: s.matchKey,
 		PasswordCallback: func(_ ssh.ConnMetadata, pw []byte) (*ssh.Permissions, error) {
 			if string(pw) == s.password {
@@ -256,14 +260,18 @@ func (s *testServer) serveSession(nc ssh.NewChannel, restricted bool) {
 			s.mu.Unlock()
 		case strings.Contains(msg.Command, "authorized_keys.sshproxy"):
 			b, _ := io.ReadAll(ch)
-			if msg.Command != writeKeysCommand(account, len(b)) {
+			switch {
+			case msg.Command != writeKeysCommand(account, len(b)):
 				status = 1
-				break
+			case s.failWrite.Load():
+			default:
+				s.mu.Lock()
+				*s.keysOf(account) = string(b)
+				s.mu.Unlock()
+				if !s.lostOK.Swap(false) {
+					io.WriteString(ch, "sshproxy-ok\n")
+				}
 			}
-			s.mu.Lock()
-			*s.keysOf(account) = string(b)
-			s.mu.Unlock()
-			io.WriteString(ch, "sshproxy-ok\n")
 		default:
 			status = 1
 		}

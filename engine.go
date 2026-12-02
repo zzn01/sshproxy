@@ -26,6 +26,7 @@ type engine struct {
 	logs   *logBuffer
 
 	reloadMu sync.Mutex // serializes reloads and config changes
+	shareMu  sync.Mutex // serializes changes to servers' authorized_keys
 	router   atomic.Pointer[router]
 
 	mu      sync.Mutex // guards the fields below

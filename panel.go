@@ -60,6 +60,9 @@ func newPanel(e *engine, addr string, prompt *uiPrompter) *panel {
 	p.api("POST /api/check", p.check)
 	p.api("POST /api/autostart", p.setAutostart)
 	p.api("POST /api/prompt", p.answerPrompt)
+	p.api("GET /api/shares", p.shares)
+	p.api("POST /api/shares", p.createShare)
+	p.api("DELETE /api/shares/{name}", p.revokeShare)
 	return p
 }
 
@@ -337,6 +340,28 @@ func (p *panel) setSystemProxy(r *http.Request) (any, error) {
 		return nil, err
 	}
 	return struct{}{}, p.switchSystemProxy(req.Enabled)
+}
+
+func (p *panel) shares(*http.Request) (any, error) {
+	return p.e.shares()
+}
+
+func (p *panel) createShare(r *http.Request) (any, error) {
+	var req struct {
+		Name    string   `json:"name"`
+		Servers []string `json:"servers"`
+		Again   bool     `json:"again"`
+	}
+	if err := decodeBody(r, &req); err != nil {
+		return nil, err
+	}
+	code, err := p.e.createShare(req.Name, req.Servers, req.Again)
+	return map[string]string{"code": code}, err
+}
+
+func (p *panel) revokeShare(r *http.Request) (any, error) {
+	unchecked, err := p.e.revokeShare(r.PathValue("name"))
+	return map[string][]string{"unchecked": unchecked}, err
 }
 
 // autostarter registers the app to start at login.
