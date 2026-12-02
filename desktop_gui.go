@@ -97,6 +97,7 @@ func (t *tray) run(ctx context.Context, p *panel, firstRun bool, shutdown func()
 	}
 	p.prompt.notify = show // a login needs the user
 	p.autostart = app.Autostart
+	p.clipboard = func() string { s, _ := app.Clipboard.Text(); return s }
 
 	tray := app.SystemTray.New()
 	menu := app.NewMenu()

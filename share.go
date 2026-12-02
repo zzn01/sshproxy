@@ -4,9 +4,13 @@ import (
 	"cmp"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"maps"
+	"net"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -217,4 +221,89 @@ func (e *engine) revokeShare(name string) (unchecked []string, err error) {
 	}
 	e.logs.logf("Revoked %s", name)
 	return st.Unchecked, nil
+}
+
+// sharePreview is what the import dialog shows before asking.
+type sharePreview struct {
+	Servers  []string `json:"servers"`
+	Replaces bool     `json:"replaces"` // current config has servers
+}
+
+func (e *engine) previewShare(code string) (sharePreview, error) {
+	c, err := decodeShareCode(code)
+	if err != nil {
+		return sharePreview{}, err
+	}
+	var p sharePreview
+	for _, sv := range c.Servers {
+		p.Servers = append(p.Servers, sv.Name)
+	}
+	e.mu.Lock()
+	p.Replaces = e.cfg != nil && len(e.cfg.Proxies) > 0
+	e.mu.Unlock()
+	return p, nil
+}
+
+// importShare replaces the servers with those of a share code and drops the
+// chains and rules, so everything goes through the fastest server. Host
+// keys are checked first so a conflict changes nothing.
+func (e *engine) importShare(code string) error {
+	c, err := decodeShareCode(code)
+	if err != nil {
+		return err
+	}
+	hostKeys := make([]ssh.PublicKey, len(c.Servers))
+	for i, sv := range c.Servers {
+		hostKeys[i], _, _, _, _ = ssh.ParseAuthorizedKey([]byte(sv.HostKey)) // checked by decodeShareCode
+		if _, err := e.auth.hostKeyKnown(net.JoinHostPort(sv.Host, sv.Port), hostKeys[i]); err != nil {
+			return fmt.Errorf("%s: %w", sv.Name, err)
+		}
+	}
+
+	keyPath := filepath.Join(filepath.Dir(e.path), "keys", "share")
+	if err := writeShareKey(keyPath, c.Key); err != nil {
+		return fmt.Errorf("save the share key: %w", err)
+	}
+	for i, sv := range c.Servers {
+		if err := e.auth.trustHostKey(net.JoinHostPort(sv.Host, sv.Port), hostKeys[i]); err != nil {
+			return fmt.Errorf("%s: %w", sv.Name, err)
+		}
+	}
+
+	err = e.modify(func(cfg *appConfig) error {
+		cfg.Proxies = map[string]proxySource{}
+		for _, sv := range c.Servers {
+			cfg.Proxies[sv.Name] = proxySource{
+				SSH:      sv.User + "@" + net.JoinHostPort(sv.Host, sv.Port),
+				Identity: keyPath,
+				Shared:   true,
+			}
+		}
+		cfg.Groups = map[string]groupSpec{}
+		cfg.Rules = nil
+		cfg.Pins = nil
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	e.logs.logf("Set up from the share code for %s", c.Name)
+	return nil
+}
+
+// writeShareKey saves an ed25519 seed as an OpenSSH private key, replacing
+// any old one.
+func writeShareKey(path string, seed []byte) error {
+	block, err := ssh.MarshalPrivateKey(ed25519.NewKeyFromSeed(seed), "")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, pem.EncodeToMemory(block), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }

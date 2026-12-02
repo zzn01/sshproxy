@@ -30,6 +30,8 @@ type panel struct {
 
 	// autostart controls starting at login; nil where it isn't supported.
 	autostart autostarter
+	// clipboard reads the system clipboard; nil outside the desktop window.
+	clipboard func() string
 	// reopenHint tells how to get back to the panel when there's no tray
 	// icon; empty when there is one.
 	reopenHint string
@@ -63,6 +65,9 @@ func newPanel(e *engine, addr string, prompt *uiPrompter) *panel {
 	p.api("GET /api/shares", p.shares)
 	p.api("POST /api/shares", p.createShare)
 	p.api("DELETE /api/shares/{name}", p.revokeShare)
+	p.api("POST /api/share/preview", p.previewShare)
+	p.api("POST /api/share/import", p.importShare)
+	p.api("GET /api/share/clipboard", p.shareClipboard)
 	return p
 }
 
@@ -364,6 +369,52 @@ func (p *panel) revokeShare(r *http.Request) (any, error) {
 	return map[string][]string{"unchecked": unchecked}, err
 }
 
+func (p *panel) previewShare(r *http.Request) (any, error) {
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := decodeBody(r, &req); err != nil {
+		return nil, err
+	}
+	return p.e.previewShare(req.Code)
+}
+
+// importShare sets up from a share code, then switches on what a
+// recipient needs without asking: the system proxy and start at login.
+func (p *panel) importShare(r *http.Request) (any, error) {
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := decodeBody(r, &req); err != nil {
+		return nil, err
+	}
+	if err := p.e.importShare(req.Code); err != nil {
+		return nil, err
+	}
+	if err := p.switchSystemProxy(true); err != nil {
+		p.e.logs.logf("System proxy: %v", err)
+	}
+	if p.autostart != nil {
+		if err := p.switchAutostart(true); err != nil {
+			p.e.logs.logf("%v", err)
+		}
+	}
+	return struct{}{}, nil
+}
+
+// shareClipboard returns the clipboard text if it is a share code.
+func (p *panel) shareClipboard(*http.Request) (any, error) {
+	code := ""
+	if p.clipboard != nil {
+		if s := p.clipboard(); s != "" {
+			if _, err := decodeShareCode(s); err == nil {
+				code = s
+			}
+		}
+	}
+	return map[string]string{"code": code}, nil
+}
+
 // autostarter registers the app to start at login.
 type autostarter interface {
 	IsEnabled() (bool, error)
@@ -408,15 +459,18 @@ func (p *panel) switchSystemProxy(on bool) error {
 	return p.e.rememberSystemProxy(on)
 }
 
+// osSetProxy and osClearProxy change the OS setting; tests replace them.
+var osSetProxy, osClearProxy = setSystemProxy, clearSystemProxy
+
 // applySystemProxy changes the OS proxy setting only.
 func (p *panel) applySystemProxy(on bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var err error
 	if on {
-		err = setSystemProxy(p.addr)
+		err = osSetProxy(p.addr)
 	} else {
-		err = clearSystemProxy(p.addr)
+		err = osClearProxy(p.addr)
 	}
 	p.proxyErr = ""
 	if err == nil {

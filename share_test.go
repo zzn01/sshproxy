@@ -3,13 +3,17 @@ package main
 import (
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 func (s *testServer) keys() string {
@@ -261,6 +265,54 @@ func TestRevokeShare(t *testing.T) {
 	}
 }
 
+func TestShareFromRoot(t *testing.T) {
+	e, _ := testEngine(t, (&scriptedPrompt{}).prompt, "http://127.0.0.1:1")
+	srv := newTestServer(t)
+	host, port, _ := net.SplitHostPort(srv.addr())
+	if _, err := e.addSSH(sshForm{Host: host, Port: port, User: "root", Password: "secret", Identity: "/nonexistent", Name: "r"}); err != nil {
+		t.Fatal(err)
+	}
+	const rootKeys = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@laptop\n"
+	srv.setKeys(rootKeys)
+
+	code, err := e.createShare("Mom", []string{"r"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := decodeShareCode(code)
+	if err != nil || c.Servers[0].User != shareAccount {
+		t.Fatalf("code %+v, %v", c, err)
+	}
+	srv.mu.Lock()
+	acct := srv.acctKeys
+	srv.mu.Unlock()
+	if srv.keys() != rootKeys || listShares(acct)[0] != "Mom" {
+		t.Fatalf("root %q, account %q", srv.keys(), acct)
+	}
+	if st, err := e.shares(); err != nil || len(st.Shares) != 1 || st.Shares[0].Name != "Mom" {
+		t.Fatalf("shares %+v, %v", st.Shares, err)
+	}
+
+	// The recipient logs in to the account.
+	r, _ := recipient(t)
+	if err := r.importShare(code); err != nil {
+		t.Fatal(err)
+	}
+	if r.app.managers["r"].client() == nil {
+		t.Fatal("recipient not connected")
+	}
+
+	if _, err := e.revokeShare("Mom"); err != nil {
+		t.Fatal(err)
+	}
+	srv.mu.Lock()
+	acct = srv.acctKeys
+	srv.mu.Unlock()
+	if acct != "" || srv.keys() != rootKeys {
+		t.Fatalf("after revoke: root %q, account %q", srv.keys(), acct)
+	}
+}
+
 func TestSharePanelRoutes(t *testing.T) {
 	e, _, _ := twoServers(t)
 	p := newPanel(e, "127.0.0.1:7890", &uiPrompter{})
@@ -279,5 +331,206 @@ func TestSharePanelRoutes(t *testing.T) {
 	w = panelRequest(t, p, "DELETE", "/api/shares/Mom", p.token, nil)
 	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"unchecked":[]}` {
 		t.Fatalf("revoke: %d %s", w.Code, w.Body)
+	}
+}
+
+// recipient is an engine on a fresh machine whose logins must never ask.
+func recipient(t *testing.T) (*engine, string) {
+	t.Helper()
+	return testEngine(t, func(q string, _ bool) (string, error) {
+		t.Errorf("recipient was asked %q", q)
+		return "", errNoTerminal
+	}, "http://127.0.0.1:1")
+}
+
+func TestImportShare(t *testing.T) {
+	o := origin(t, false)
+	sharer, a, b := twoServers(t)
+	if err := sharer.putGroup("main", policyFallback, []string{"a", "b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sharer.setRouting(nil, "main"); err != nil {
+		t.Fatal(err)
+	}
+	code, err := sharer.createShare("Mom", []string{"a", "b"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	e, proxy := recipient(t)
+	if err := e.importShare(code); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		if e.app.managers[name].client() == nil {
+			t.Fatalf("%s not connected", name)
+		}
+	}
+	cfg, err := loadAppConfig(e.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(filepath.Dir(e.path), "keys", "share")
+	for name, s := range map[string]*testServer{"a": a, "b": b} {
+		if p := cfg.Proxies[name]; p != (proxySource{SSH: "tester@" + s.addr(), Identity: keyPath, Shared: true, line: p.line}) {
+			t.Fatalf("proxy %s = %+v", name, p)
+		}
+	}
+	// The sharer's chains and rules stay behind.
+	if len(cfg.Groups) != 0 || len(cfg.Rules) != 0 {
+		t.Fatalf("groups %+v rules %+v", cfg.Groups, cfg.Rules)
+	}
+	if fi, err := os.Stat(keyPath); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("key file: %v %v", fi, err)
+	}
+	if fi, err := os.Stat(filepath.Dir(keyPath)); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("key dir: %v %v", fi, err)
+	}
+	known, _ := os.ReadFile(e.auth.knownHosts)
+	for _, s := range []*testServer{a, b} {
+		line := knownhosts.Line([]string{knownhosts.Normalize(s.addr())}, s.hostKey.PublicKey())
+		if !strings.Contains(string(known), line+"\n") {
+			t.Fatalf("known_hosts lacks %q:\n%s", line, known)
+		}
+	}
+	if got := get(t, proxyClient("http://"+proxy, nil), o.URL+"/shared"); got != "hello /shared" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestImportShareHostKeyConflict(t *testing.T) {
+	sharer, a, _ := twoServers(t)
+	code, err := sharer.createShare("Mom", []string{"a", "b"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _ := recipient(t)
+	_, other, _ := ed25519.GenerateKey(nil)
+	otherKey, _ := ssh.NewSignerFromKey(other)
+	known := knownhosts.Line([]string{knownhosts.Normalize(a.addr())}, otherKey.PublicKey()) + "\n"
+	if err := os.WriteFile(e.auth.knownHosts, []byte(known), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var changed *hostKeyChangedError
+	if err := e.importShare(code); !errors.As(err, &changed) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(e.path), "keys", "share")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("key file written: %v", err)
+	}
+	if _, err := os.Stat(e.path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("config written: %v", err)
+	}
+	if data, _ := os.ReadFile(e.auth.knownHosts); string(data) != known {
+		t.Fatalf("known_hosts changed:\n%s", data)
+	}
+}
+
+func TestImportShareReplacesConfig(t *testing.T) {
+	sharer, a, b := twoServers(t)
+	code, err := sharer.createShare("Mom", []string{"a", "b"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _ := recipient(t)
+	if p, err := e.previewShare(code); err != nil || p.Replaces || !slices.Equal(p.Servers, []string{"a", "b"}) {
+		t.Fatalf("empty preview = %+v %v", p, err)
+	}
+	mine := newTestServer(t)
+	keyPath, pub := shareKeyFile(t)
+	mine.setKeys(shareLine(pub, "Me") + "\n")
+	if err := e.modify(func(cfg *appConfig) error {
+		cfg.Listen = "127.0.0.1:7999"
+		cfg.Proxies["mine"] = proxySource{SSH: "tester@" + mine.addr(), Identity: keyPath}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := e.previewShare(code); err != nil || !p.Replaces {
+		t.Fatalf("preview = %+v %v", p, err)
+	}
+	if err := e.importShare(code); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadAppConfig(e.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Proxies) != 2 || cfg.Proxies["a"].SSH != "tester@"+a.addr() || cfg.Proxies["b"].SSH != "tester@"+b.addr() || cfg.Listen != "127.0.0.1:7999" {
+		t.Fatalf("config = %+v", cfg)
+	}
+}
+
+func TestImportBadCode(t *testing.T) {
+	e, _ := recipient(t)
+	if err := e.importShare("hello"); err != errBadShareCode {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := e.previewShare("hello"); err != errBadShareCode {
+		t.Fatalf("preview: %v", err)
+	}
+	entries, _ := os.ReadDir(filepath.Dir(e.path))
+	if len(entries) != 0 {
+		t.Fatalf("wrote %v", entries)
+	}
+}
+
+func TestImportTurnsOnSwitches(t *testing.T) {
+	var set []string
+	osSetProxy = func(addr string) error { set = append(set, addr); return nil }
+	osClearProxy = func(string) error { return nil }
+	t.Cleanup(func() { osSetProxy, osClearProxy = setSystemProxy, clearSystemProxy })
+
+	sharer, _, _ := twoServers(t)
+	code, err := sharer.createShare("Mom", []string{"a"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _ := recipient(t)
+	p := newPanel(e, "127.0.0.1:7890", &uiPrompter{})
+	fake := &fakeAutostart{}
+	p.autostart = fake
+
+	w := panelRequest(t, p, "POST", "/api/share/preview", p.token, map[string]string{"code": code})
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"servers":["a"],"replaces":false}` {
+		t.Fatalf("preview: %d %s", w.Code, w.Body)
+	}
+	if w := panelRequest(t, p, "POST", "/api/share/import", p.token, map[string]string{"code": code}); w.Code != 200 {
+		t.Fatalf("import: %d %s", w.Code, w.Body)
+	}
+	if !fake.on || !slices.Equal(set, []string{"127.0.0.1:7890"}) || !p.systemProxyOn() {
+		t.Fatalf("autostart %v, system proxy %v", fake.on, set)
+	}
+	if cfg, err := loadAppConfig(e.path); err != nil || !cfg.SystemProxy {
+		t.Fatalf("config %+v %v", cfg, err)
+	}
+	if w := panelRequest(t, p, "POST", "/api/share/import", p.token, map[string]string{"code": "hello"}); w.Code != 400 || !strings.Contains(w.Body.String(), "isn't a complete") {
+		t.Fatalf("bad code: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestShareClipboard(t *testing.T) {
+	sharer, _, _ := twoServers(t)
+	code, err := sharer.createShare("Mom", []string{"a"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _ := recipient(t)
+	p := newPanel(e, "127.0.0.1:7890", &uiPrompter{})
+	for _, c := range []struct {
+		clipboard func() string
+		want      string
+	}{
+		{nil, ""},
+		{func() string { return "hello" }, ""},
+		{func() string { return code }, code},
+	} {
+		p.clipboard = c.clipboard
+		w := panelRequest(t, p, "GET", "/api/share/clipboard", p.token, nil)
+		var got struct{ Code string }
+		json.NewDecoder(w.Body).Decode(&got)
+		if w.Code != 200 || got.Code != c.want {
+			t.Fatalf("clipboard: %d %s", w.Code, w.Body)
+		}
 	}
 }

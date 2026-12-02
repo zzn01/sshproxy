@@ -315,16 +315,54 @@ func (a *authenticator) hostKeyCallback(hostname string, remote net.Addr, key ss
 	if len(ke.Want) > 0 {
 		return &hostKeyChangedError{host: knownhosts.Normalize(hostname), fingerprint: fp}
 	}
+	if err := a.addKnownHost(hostname, key); err != nil {
+		return err
+	}
+	notify("New server %s, trusted key %s", knownhosts.Normalize(hostname), fp)
+	return nil
+}
+
+func (a *authenticator) addKnownHost(hostport string, key ssh.PublicKey) error {
 	f, err := os.OpenFile(a.knownHosts, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("write known_hosts: %w", err)
 	}
 	defer f.Close()
-	if _, err := fmt.Fprintln(f, knownhosts.Line([]string{knownhosts.Normalize(hostname)}, key)); err != nil {
+	if _, err := fmt.Fprintln(f, knownhosts.Line([]string{knownhosts.Normalize(hostport)}, key)); err != nil {
 		return fmt.Errorf("write known_hosts: %w", err)
 	}
-	notify("New server %s, trusted key %s", knownhosts.Normalize(hostname), fp)
 	return nil
+}
+
+// hostKeyKnown reports whether known_hosts already has key for hostport.
+// A different key recorded for it is a *hostKeyChangedError.
+func (a *authenticator) hostKeyKnown(hostport string, key ssh.PublicKey) (bool, error) {
+	check, err := a.openKnownHosts()
+	if err != nil {
+		return false, fmt.Errorf("read known_hosts: %w", err)
+	}
+	err = check(hostport, &net.TCPAddr{}, key)
+	var ke *knownhosts.KeyError
+	switch {
+	case err == nil:
+		return true, nil
+	case !errors.As(err, &ke):
+		return false, err
+	case len(ke.Want) > 0:
+		return false, &hostKeyChangedError{host: knownhosts.Normalize(hostport), fingerprint: ssh.FingerprintSHA256(key)}
+	}
+	return false, nil
+}
+
+// trustHostKey records key for hostport ([host]:port normalized) in
+// known_hosts. Same key already present: no-op. Different key present:
+// *hostKeyChangedError.
+func (a *authenticator) trustHostKey(hostport string, key ssh.PublicKey) error {
+	known, err := a.hostKeyKnown(hostport, key)
+	if err != nil || known {
+		return err
+	}
+	return a.addKnownHost(hostport, key)
 }
 
 // knownAlgorithms returns host key algorithms matching keys already recorded
