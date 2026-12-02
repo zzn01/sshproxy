@@ -640,7 +640,7 @@ $("shareForm").onsubmit = async e => {
   $("shareCreate").disabled = false;
 };
 $("shareCopy").onclick = () => {
-  navigator.clipboard?.writeText($("shareCode").value).then(() => {
+  copyText($("shareCode").value).then(() => {
     $("shareCopy").textContent = "Copied"; setTimeout(() => $("shareCopy").textContent = "Copy", 1500);
   }, () => $("shareCode").select());
 };
@@ -1121,16 +1121,27 @@ function shellLine() {
   return /Win/.test(navigator.userAgent) ? `$env:HTTP_PROXY="${p}"; $env:HTTPS_PROXY="${p}"`
     : `export http_proxy=${p} https_proxy=${p}`;
 }
-$("copyShell").onclick = () => {
-  navigator.clipboard?.writeText(shellLine());
+$("copyShell").onclick = () => copyText(shellLine()).then(() => {
   $("copyShell").textContent = "Copied, paste it into your terminal";
   setTimeout(() => $("copyShell").textContent = "Copy terminal command", 2500);
-};
+}, () => {});
 
-$("copy").onclick = () => {
-  navigator.clipboard?.writeText("http://" + $("addr").textContent);
+$("copy").onclick = () => copyText("http://" + $("addr").textContent).then(() => {
   $("copy").textContent = "Copied"; setTimeout(() => $("copy").textContent = "Copy", 1500);
-};
+}, () => {});
+
+// copyText copies text. The desktop window's page may not count as secure,
+// which hides the clipboard API; copying a selection works there.
+function copyText(text) {
+  if (navigator.clipboard) return navigator.clipboard.writeText(text);
+  const t = document.createElement("textarea");
+  t.value = text;
+  document.body.append(t);
+  t.select();
+  const ok = document.execCommand("copy");
+  t.remove();
+  return ok ? Promise.resolve() : Promise.reject(new Error("can't copy"));
+}
 
 async function answer(cancel) {
   const id = shownPrompt;
