@@ -20,6 +20,7 @@ type dest struct {
 	IdentityFiles []string
 	Jump          *dest
 	ProxyCommand  string // command whose stdin/stdout is the connection
+	Shared        bool   // log in with the share key only, never prompt
 }
 
 func (d *dest) addr() string { return net.JoinHostPort(d.Host, d.Port) }

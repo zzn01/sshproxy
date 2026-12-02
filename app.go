@@ -14,12 +14,23 @@ import (
 
 // app is the set of outbounds built from a config file.
 type app struct {
-	router  *router
-	status  []string    // one line per proxy / group for the banner
-	closers []io.Closer // every proxy, closed on exit
-	sources []appSource // proxies in name order, for the control panel
-	groups  []appSource // groups in name order ("fastest" last)
-	byName  map[string]*group
+	router   *router
+	status   []string    // one line per proxy / group for the banner
+	closers  []io.Closer // every proxy, closed on exit
+	sources  []appSource // proxies in name order, for the control panel
+	groups   []appSource // groups in name order ("fastest" last)
+	byName   map[string]*group
+	managers map[string]*sshManager // by proxy name
+}
+
+// revoked reports whether a shared server rejected its key after connecting.
+func (a *app) revoked() bool {
+	for _, m := range a.managers {
+		if m.revoked.Load() {
+			return true
+		}
+	}
+	return false
 }
 
 // appSource describes one proxy or group for the control panel.
@@ -38,9 +49,10 @@ func (a *app) Close() {
 
 // startApp connects every SSH server and wires groups and rules. Servers
 // that are unreachable keep retrying in the background; login and host key
-// errors are returned, since only the user can fix them.
+// errors are returned, since only the user can fix them (except a revoked
+// share, which the panel shows).
 func startApp(ctx context.Context, cfg *appConfig, auth *authenticator, sshCfg sshConfig, hc healthConfig, logf func(string, ...any)) (*app, error) {
-	a := &app{}
+	a := &app{managers: map[string]*sshManager{}}
 	status := map[string]string{}
 	leaves := map[string]*leaf{outDirect: newLeaf(outDirect, &directOutbound{net.Dialer{Timeout: dialTimeout}}, logf)}
 	groups := map[string]*group{}
@@ -53,6 +65,7 @@ func startApp(ctx context.Context, cfg *appConfig, auth *authenticator, sshCfg s
 		if err != nil {
 			return nil, fmt.Errorf("proxies.%s: %w", name, err)
 		}
+		d.Shared = p.Shared
 		managers[i] = newSSHManager(d, auth, prefixLog(logf, name))
 	}
 
@@ -65,7 +78,9 @@ func startApp(ctx context.Context, cfg *appConfig, auth *authenticator, sshCfg s
 	}
 	wg.Wait()
 	for i, err := range errs {
-		if err != nil && !errors.As(err, new(*unreachableError)) {
+		// A revoked share is marked by run; the other servers may still
+		// let the recipient in.
+		if err != nil && !errors.As(err, new(*unreachableError)) && !errors.Is(err, errShareRevoked) {
 			for _, c := range clients {
 				if c != nil {
 					c.Close()
@@ -77,10 +92,13 @@ func startApp(ctx context.Context, cfg *appConfig, auth *authenticator, sshCfg s
 	for i, m := range managers {
 		go m.run(clients[i])
 		state := "connected"
-		if clients[i] == nil {
+		if errors.Is(errs[i], errShareRevoked) {
+			state = "access removed"
+		} else if clients[i] == nil {
 			state = "unreachable, retrying in background"
 		}
 		a.closers = append(a.closers, m)
+		a.managers[sshNames[i]] = m
 		status[sshNames[i]] = fmt.Sprintf("ssh %s, %s", m.dest, state)
 		leaves[sshNames[i]] = newLeaf(sshNames[i], m, logf)
 	}

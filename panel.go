@@ -224,6 +224,9 @@ func (p *panel) state(*http.Request) (any, error) {
 		st.Autostart = &on
 	}
 	if a != nil {
+		if st.Error == "" && a.revoked() {
+			st.Error = errShareRevoked.Error()
+		}
 		for _, src := range a.sources {
 			d := describe(src)
 			if cfg != nil && src.kind == "ssh" {

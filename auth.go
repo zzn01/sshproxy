@@ -108,6 +108,14 @@ func (a *authenticator) secret(key, prompt string, fresh, echo bool) (string, er
 // returned cleanup func must be called once the handshake is over.
 func (a *authenticator) clientConfig(d *dest) (*ssh.ClientConfig, func()) {
 	cleanup := func() {}
+	if d.Shared {
+		return &ssh.ClientConfig{
+			User:              d.User,
+			Auth:              []ssh.AuthMethod{ssh.PublicKeys(a.plainKeys(d)...)},
+			HostKeyCallback:   a.hostKeyCallback,
+			HostKeyAlgorithms: a.knownAlgorithms(d.addr()),
+		}, cleanup
+	}
 	var agentSigners func() ([]ssh.Signer, error)
 	if sock := os.Getenv("SSH_AUTH_SOCK"); a.useAgent && sock != "" {
 		if conn, err := net.Dial("unix", sock); err == nil {

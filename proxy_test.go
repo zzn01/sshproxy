@@ -41,6 +41,13 @@ type testServer struct {
 	banner    string // printed before every command, like a login shell's rc file
 }
 
+// setKeys replaces the simulated authorized_keys.
+func (s *testServer) setKeys(content string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.authKeys = content
+}
+
 func newTestServer(t *testing.T) *testServer {
 	return newTestServerOn(t, "127.0.0.1:0")
 }

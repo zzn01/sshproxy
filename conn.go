@@ -27,13 +27,15 @@ type sshManager struct {
 	auth *authenticator
 	logf func(format string, args ...any)
 
-	ctx    context.Context // canceled by Close
-	cancel context.CancelFunc
-	failed atomic.Bool // gave up reconnecting
+	ctx     context.Context // canceled by Close
+	cancel  context.CancelFunc
+	failed  atomic.Bool // gave up reconnecting
+	revoked atomic.Bool // gave up because a shared login was rejected
 
-	mu     sync.Mutex
-	client *ssh.Client
-	ready  chan struct{} // closed once client is set
+	mu    sync.Mutex
+	cur   *ssh.Client
+	key   ssh.PublicKey // host key from the last successful handshake
+	ready chan struct{} // closed once cur is set
 }
 
 func newSSHManager(d *dest, auth *authenticator, logf func(string, ...any)) *sshManager {
@@ -46,6 +48,10 @@ func (m *sshManager) Close() error {
 	m.cancel()
 	return nil
 }
+
+// errShareRevoked is what a shared server's rejected login means: the
+// sharer removed or changed the key.
+var errShareRevoked = errors.New("Your access was removed or changed. Ask for a new share code.")
 
 // unreachableError means the TCP connection to the SSH server failed.
 type unreachableError struct {
@@ -97,12 +103,27 @@ func (m *sshManager) handshake(via *ssh.Client, d *dest) (*ssh.Client, error) {
 	}
 	cfg, cleanup := m.auth.clientConfig(d)
 	defer cleanup()
+	if d == m.dest { // not the jump host
+		check := cfg.HostKeyCallback
+		cfg.HostKeyCallback = func(host string, remote net.Addr, key ssh.PublicKey) error {
+			if err := check(host, remote, key); err != nil {
+				return err
+			}
+			m.mu.Lock()
+			m.key = key
+			m.mu.Unlock()
+			return nil
+		}
+	}
 	sc, chans, reqs, err := ssh.NewClientConn(conn, d.addr(), cfg)
 	if err != nil {
 		conn.Close()
 		if cc, ok := conn.(*commandConn); ok && cc.stderr() != "" {
 			// The command failed (e.g. "nc: command not found").
 			return nil, &unreachableError{addr: d.addr(), err: fmt.Errorf("ProxyCommand: %s", cc.stderr())}
+		}
+		if d.Shared && strings.Contains(err.Error(), "unable to authenticate") {
+			return nil, errShareRevoked
 		}
 		return nil, fmt.Errorf("%s: %w", d, err)
 	}
@@ -147,7 +168,12 @@ func (m *sshManager) reconnect(ctx context.Context) *ssh.Client {
 			return c
 		}
 		if isFatal(err) {
-			m.logf("%s\nGiving up on %s; fix the problem and restart sshproxy.", explain(err), m.dest.Host)
+			if errors.Is(err, errShareRevoked) {
+				m.logf("%s", explain(err))
+				m.revoked.Store(true)
+			} else {
+				m.logf("%s\nGiving up on %s; fix the problem and restart sshproxy.", explain(err), m.dest.Host)
+			}
 			m.failed.Store(true)
 			return nil
 		}
@@ -184,7 +210,7 @@ func (m *sshManager) connectWithRetry(ctx context.Context) (*ssh.Client, error) 
 // isFatal reports connect errors that retrying cannot fix.
 func isFatal(err error) bool {
 	var hk *hostKeyChangedError
-	return errors.As(err, &hk) || errors.Is(err, errNoTerminal) || errors.Is(err, errPromptCanceled) ||
+	return errors.As(err, &hk) || errors.Is(err, errNoTerminal) || errors.Is(err, errPromptCanceled) || errors.Is(err, errShareRevoked) ||
 		strings.Contains(err.Error(), "unable to authenticate")
 }
 
@@ -192,20 +218,35 @@ func isFatal(err error) bool {
 func (m *sshManager) connected() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.client != nil
+	return m.cur != nil
+}
+
+// client returns the current connection, or nil while disconnected.
+func (m *sshManager) client() *ssh.Client {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cur
+}
+
+// hostKey returns the server's key from the last successful handshake, or
+// nil before the first one.
+func (m *sshManager) hostKey() ssh.PublicKey {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.key
 }
 
 func (m *sshManager) setClient(c *ssh.Client) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.client = c
+	m.cur = c
 	close(m.ready)
 }
 
 func (m *sshManager) clearClient() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.client = nil
+	m.cur = nil
 	m.ready = make(chan struct{})
 }
 
@@ -249,7 +290,7 @@ func (m *sshManager) Dial(ctx context.Context, addr string) (net.Conn, error) {
 	defer cancel()
 	for {
 		m.mu.Lock()
-		c, ready := m.client, m.ready
+		c, ready := m.cur, m.ready
 		m.mu.Unlock()
 		if c != nil {
 			return c.DialContext(ctx, "tcp", addr)
@@ -272,6 +313,8 @@ func explain(err error) string {
 		return hk.Error()
 	case errors.Is(err, errNoTerminal):
 		return errNoTerminal.Error()
+	case errors.Is(err, errShareRevoked):
+		return errShareRevoked.Error()
 	case errors.As(err, &ue):
 		return ue.Error() + " (check the address, port and your network)"
 	case strings.Contains(err.Error(), "unable to authenticate"):

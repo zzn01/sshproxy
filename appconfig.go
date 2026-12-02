@@ -49,6 +49,7 @@ type proxySource struct {
 	SSH      string `yaml:"ssh"`
 	Identity string `yaml:"identity"`
 	Jump     string `yaml:"jump"`
+	Shared   bool   `yaml:"shared"` // logs in with an imported share key only
 	line     int
 }
 
@@ -60,7 +61,7 @@ func (p *proxySource) UnmarshalYAML(n *yaml.Node) error {
 		return nil
 	case yaml.MappingNode:
 		type plain proxySource
-		if err := decodeStrict(n, (*plain)(p), "ssh", "identity", "jump"); err != nil {
+		if err := decodeStrict(n, (*plain)(p), "ssh", "identity", "jump", "shared"); err != nil {
 			return err
 		}
 		p.line = n.Line
@@ -175,15 +176,16 @@ func (c *appConfig) save() error {
 }
 
 func (p proxySource) MarshalYAML() (any, error) {
-	if p.Identity == "" && p.Jump == "" {
+	if p.Identity == "" && p.Jump == "" && !p.Shared {
 		return p.SSH, nil
 	}
 	type plain struct {
 		SSH      string `yaml:"ssh"`
 		Identity string `yaml:"identity,omitempty"`
 		Jump     string `yaml:"jump,omitempty"`
+		Shared   bool   `yaml:"shared,omitempty"`
 	}
-	return plain{p.SSH, p.Identity, p.Jump}, nil
+	return plain{p.SSH, p.Identity, p.Jump, p.Shared}, nil
 }
 
 func (g groupSpec) MarshalYAML() (any, error) {
